@@ -61,18 +61,60 @@ parser.add_argument("--flops", action="store_true", help="Compute FLOPs")
 parser.add_argument("--log_gpu_mem", action="store_true", help="Log detailed GPU memory usage")
 parser.add_argument("--mask_decay", type=float, default=0.0, help="Mask decay. e.g. 0.1 means decay by 0.1 \
                     over the course of training")
+parser.add_argument("--electra_lambda", type=float, default=50.0, help="Weight on the discriminator's RTD \
+                    loss when --custom electra is used: total_loss = gen_loss + electra_lambda * disc_loss. \
+                    Default 50, matching Clark et al. 2020.")
+parser.add_argument("--electra_gen_layer_divisor", type=int, default=4, help="Generator depth = discriminator \
+                    num_hidden_layers // this value (min 1). Only used with --custom electra.")
+parser.add_argument("--electra_gen_intermediate_divisor", type=int, default=4, help="Generator FFN width = \
+                    discriminator intermediate_size // this value. Only used with --custom electra.")
+parser.add_argument("--electra_no_tie_embeddings", action="store_true", help="Disable token-embedding sharing \
+                    between generator and discriminator (shared by default). Only used with --custom electra.")
+parser.add_argument("--electra_sample_temperature", type=float, default=1.0, help="Temperature for sampling \
+                    replacement tokens from the generator's softmax. Only used with --custom electra.")
+parser.add_argument("--electra_discriminator_path", type=str, default="", help="Path to a checkpoint saved \
+                    by `--custom electra` (a discriminator directory containing config.json + weights). \
+                    Required by --custom electra_head: loads this as the backbone for a fresh MLM head, so \
+                    the result is scoreable with standard pseudo-log-likelihood. The discriminator checkpoint \
+                    itself is only ever read, never modified -- it remains independently usable for \
+                    fine-tuning tasks regardless of whether you also do this.")
+parser.add_argument("--electra_unfreeze_layers", type=int, default=2, help="Only used with --custom \
+                    electra_head. Number of the discriminator's top transformer layers to unfreeze (0 = \
+                    fully frozen / pure linear probing). Token embeddings stay frozen regardless. The top \
+                    layers are the most specialized for the binary RTD decision, so letting them adapt can \
+                    free up capacity for MLM specifically, at the cost of training more parameters.")
+parser.add_argument("--electra_head_layers", type=int, default=2, help="Only used with --custom \
+                    electra_head. Depth of the new MLM head's transform (dense -> activation -> LayerNorm \
+                    blocks) before the tied-embedding output projection. 1 reproduces the standard, thin \
+                    single-layer DeBERTa MLM head; >1 gives the head more capacity to recombine the \
+                    (possibly frozen) backbone's representations non-linearly.")
+parser.add_argument("--electra_head_dropout", type=float, default=0.1, help="Dropout between the new MLM \
+                    head's transform layers (only applies when --electra_head_layers > 1). Only used with \
+                    --custom electra_head.")
 
 def evaluate(model, tokenizer, dataloader, args):
     model.eval()
     correct = 0
     total = 0
     avg_loss = 0
+    rtd_correct = 0
+    rtd_total = 0
+    rtd_tp = rtd_fp = rtd_fn = 0
     with torch.no_grad():
         for step, batch in enumerate(dataloader):
             if len(batch["input_ids"]) == 0:
                 continue # NOTE: not sure why this happens in 100M case...
 
-            masked_batch = mask_batch(batch, tokenizer, mask_weights=None, mlm_prob=0.15, mask_replace_prob=0.8, random_replace_prob=0.1)
+            # NOTE: previously hardcoded to mlm_prob=0.15, mask_replace_prob=0.8,
+            # random_replace_prob=0.1 regardless of training-time args. Fixed to
+            # respect the configured args so eval-time corruption matches what the
+            # model was actually trained on. This also matters for --custom electra,
+            # where main() forces mask_replace_prob=1.0/random_replace_prob=0.0
+            # (the discriminator's RTD framing assumes 100% [MASK] at masked
+            # positions for the generator's input).
+            masked_batch = mask_batch(batch, tokenizer, mask_weights=None, mlm_prob=args.mlm_prob,
+                                       mask_replace_prob=args.mask_replace_prob,
+                                       random_replace_prob=args.random_replace_prob)
             # split batch into grad_acc chunks
             batches = split_batch(masked_batch, args)
             for minibatch in batches:
@@ -88,8 +130,29 @@ def evaluate(model, tokenizer, dataloader, args):
                 correct += (preds[label_mask] == labels[label_mask]).sum().item()
                 total += preds[label_mask].numel()
 
+                if hasattr(outputs, "disc_logits"):
+                    disc_preds = outputs.disc_logits > 0
+                    valid = outputs.disc_mask
+                    disc_labels = outputs.disc_labels.bool()
+                    rtd_correct += ((disc_preds == disc_labels) & valid).sum().item()
+                    rtd_total += valid.sum().item()
+                    rtd_tp += (disc_preds & disc_labels & valid).sum().item()
+                    rtd_fp += (disc_preds & ~disc_labels & valid).sum().item()
+                    rtd_fn += (~disc_preds & disc_labels & valid).sum().item()
+
     model.train()
-    return {'acc': 100 * correct / total, 'loss': avg_loss / (len(dataloader) * args.grad_acc)}
+    metrics = {'acc': 100 * correct / total, 'loss': avg_loss / (len(dataloader) * args.grad_acc)}
+    if rtd_total > 0:
+        precision = rtd_tp / (rtd_tp + rtd_fp) if (rtd_tp + rtd_fp) > 0 else 0.0
+        recall = rtd_tp / (rtd_tp + rtd_fn) if (rtd_tp + rtd_fn) > 0 else 0.0
+        f1 = 2 * precision * recall / (precision + recall) if (precision + recall) > 0 else 0.0
+        metrics.update({
+            'rtd_acc': 100 * rtd_correct / rtd_total,
+            'rtd_precision': precision,
+            'rtd_recall': recall,
+            'rtd_f1': f1,
+        })
+    return metrics
 
 
 def regroup_texts(args, max_seq_len):
@@ -310,10 +373,11 @@ def train(args, model, tokenizer, train_dataloader, eval_dataloader):
         from fvcore.nn import FlopCountAnalysis
 
 
+    trainable_params = [p for p in model.parameters() if p.requires_grad]
     if args.lamb:
-        optimizer = LAMB(model.parameters(), lr=args.lr, betas=(0.9, 0.98), eps=1e-08, weight_decay=args.weight_decay)
+        optimizer = LAMB(trainable_params, lr=args.lr, betas=(0.9, 0.98), eps=1e-08, weight_decay=args.weight_decay)
     else:
-        optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, betas=(0.9, 0.95), eps=1e-08, weight_decay=args.weight_decay)
+        optimizer = torch.optim.AdamW(trainable_params, lr=args.lr, betas=(0.9, 0.95), eps=1e-08, weight_decay=args.weight_decay)
     scheduler = get_cosine_schedule_with_warmup(optimizer, num_warmup_steps=args.total_steps//100, num_training_steps=args.total_steps)
 
     model.train()
@@ -461,8 +525,21 @@ def train(args, model, tokenizer, train_dataloader, eval_dataloader):
                 # ----- LOGGING -----
                 if is_step("logging", global_step, args):
                     epoch_float = global_step * args.epochs / args.total_steps
-                    print(f"Epoch {epoch_float:.2f}, Loss: {loss.item():.4f}, LR: {scheduler.get_last_lr()[0]:.2e}", flush=True)
-                    
+                    log_msg = f"Epoch {epoch_float:.2f}, Loss: {loss.item():.4f}, LR: {scheduler.get_last_lr()[0]:.2e}"
+
+                    electra_log = {}
+                    if hasattr(outputs, "disc_logits"):
+                        from electra_model import rtd_stats
+                        stats = rtd_stats(outputs.disc_logits, outputs.disc_labels, outputs.disc_mask)
+                        log_msg += (f", GenLoss: {outputs.gen_loss.item():.4f}, DiscLoss: {outputs.disc_loss.item():.4f}, "
+                                    f"RTD-Acc: {stats['rtd_acc']:.2f}, RTD-F1: {stats['rtd_f1']*100:.2f}, "
+                                    f"ReplacedRate: {stats['rtd_replaced_rate']*100:.2f}")
+                        electra_log = {f"electra/{k}": v for k, v in stats.items()}
+                        electra_log["electra/gen_loss"] = outputs.gen_loss.item()
+                        electra_log["electra/disc_loss"] = outputs.disc_loss.item()
+
+                    print(log_msg, flush=True)
+
                     if args.log_gpu_mem:
                         print(f"GPU memory allocated: {torch.cuda.memory_allocated() / 1024**3:.2f} GB")
                         print(f"GPU memory reserved: {torch.cuda.memory_reserved() / 1024**3:.2f} GB")
@@ -473,6 +550,7 @@ def train(args, model, tokenizer, train_dataloader, eval_dataloader):
                             "loss": loss.item(),
                             "lr": scheduler.get_last_lr()[0]
                         }
+                        log_dict.update(electra_log)
                         if args.log_gpu_mem:
                             log_dict.update({
                                 "gpu_memory_allocated": torch.cuda.memory_allocated() / 1024**3,
@@ -484,12 +562,16 @@ def train(args, model, tokenizer, train_dataloader, eval_dataloader):
                 if is_step("eval", global_step, args):
                     metrics = evaluate(model, tokenizer, eval_dataloader, args)
                     print(f"----- Eval accuracy: {metrics['acc']:.2f}, Loss: {metrics['loss']:.4f} -----", flush=True)
+                    if 'rtd_acc' in metrics:
+                        print(f"----- Eval RTD accuracy: {metrics['rtd_acc']:.2f}, F1: {metrics['rtd_f1']*100:.2f} -----", flush=True)
 
                     if args.wandb:
-                        wandb.log({
+                        wandb_eval_log = {
                             "eval_acc": metrics["acc"],
                             "eval_loss": metrics["loss"]
-                        })
+                        }
+                        wandb_eval_log.update({f"eval_{k}": v for k, v in metrics.items() if k.startswith("rtd_")})
+                        wandb.log(wandb_eval_log)
 
                 # ----- SAVING -----
                 if is_step("save", global_step, args):
@@ -505,6 +587,8 @@ def train(args, model, tokenizer, train_dataloader, eval_dataloader):
 
     metrics = evaluate(model, tokenizer, eval_dataloader, args)
     print(f"Final eval accuracy: {metrics['acc']:.2f}, Loss: {metrics['loss']:.4f}", flush=True)
+    if 'rtd_acc' in metrics:
+        print(f"Final eval RTD accuracy: {metrics['rtd_acc']:.2f}, F1: {metrics['rtd_f1']*100:.2f}", flush=True)
 
     save_path = os.path.join(args.output_path, f"checkpoint-{args.total_steps}")
     model.save_pretrained(save_path)
@@ -526,6 +610,21 @@ def main():
     args = parser.parse_args()
     args.max_seq_len = parse_max_seq_len(args.max_seq_len)
     set_seed(args.seed)
+
+    if args.custom == "electra":
+        # The ELECTRA generator must see 100% [MASK] at selected positions --
+        # the BERT-style 80/10/10 mask/random/keep-original scheme exists
+        # specifically to reduce train/inference mismatch from a [MASK] token
+        # the downstream model never otherwise sees, which doesn't apply here
+        # (the discriminator never sees [MASK] either way; see electra_model.py
+        # module docstring, point 3). Overriding rather than asserting so a
+        # plain `--custom electra` invocation just works.
+        if args.mask_replace_prob != 1.0 or args.random_replace_prob != 0.0:
+            print(f"[electra] Overriding mask_replace_prob ({args.mask_replace_prob} -> 1.0) and "
+                  f"random_replace_prob ({args.random_replace_prob} -> 0.0): the ELECTRA generator "
+                  f"needs 100% [MASK] at selected positions. See electra_model.py for why.", flush=True)
+        args.mask_replace_prob = 1.0
+        args.random_replace_prob = 0.0
 
     if args.wandb:
         assert wandb_available
@@ -560,10 +659,87 @@ def main():
     elif args.custom == "lora":
         from ngram_model import LoraModelForMaskedLM
         model = LoraModelForMaskedLM(config)
+    elif args.custom == "electra":
+        from electra_model import ElectraForBabyLM
+        model = ElectraForBabyLM(
+            config,
+            tokenizer,
+            gen_layer_divisor=args.electra_gen_layer_divisor,
+            gen_intermediate_divisor=args.electra_gen_intermediate_divisor,
+            rtd_lambda=args.electra_lambda,
+            tie_embeddings=not args.electra_no_tie_embeddings,
+            sample_temperature=args.electra_sample_temperature,
+        )
+        print(f"[electra] discriminator: {config.num_hidden_layers} layers, hidden_size={config.hidden_size}, "
+              f"intermediate_size={config.intermediate_size}", flush=True)
+        print(f"[electra] generator: {model.gen_config.num_hidden_layers} layers, "
+              f"hidden_size={model.gen_config.hidden_size}, intermediate_size={model.gen_config.intermediate_size}, "
+              f"tied_embeddings={not args.electra_no_tie_embeddings}", flush=True)
+    elif args.custom == "electra_head":
+        # Approach B from our earlier discussion: take a previously-trained
+        # --custom electra discriminator checkpoint and train a fresh MLM
+        # head on top of it (by default mostly frozen, with the top
+        # --electra_unfreeze_layers transformer layers left adaptable, and a
+        # --electra_head_layers-deep transform instead of the stock single
+        # layer). This is a *separate, additive* step -- the discriminator
+        # checkpoint at --electra_discriminator_path is only ever read here,
+        # never modified, so it remains fully usable on its own for
+        # fine-tuning tasks (the standard ELECTRA downstream use case)
+        # whether or not you ever run this. The result is directly scoreable
+        # with regular pseudo-log-likelihood (score_blimp.py --scoring_mode
+        # mlm). See electra_model.py's module-level comment above
+        # ElectraHeadForMaskedLM for the full design rationale.
+        from electra_model import ElectraHeadConfig, ElectraHeadForMaskedLM
+
+        assert args.electra_discriminator_path, ("--custom electra_head requires --electra_discriminator_path "
+            "pointing at a checkpoint saved by `--custom electra` (e.g. models/electra_model/checkpoint-XXXX).")
+
+        disc_config = AutoConfig.from_pretrained(args.electra_discriminator_path, trust_remote_code=True)
+        if disc_config.vocab_size != tokenizer.vocab_size:
+            print(f"[electra_head] WARNING: tokenizer vocab_size ({tokenizer.vocab_size}) doesn't match the "
+                  f"loaded discriminator's vocab_size ({disc_config.vocab_size}). Make sure --tokenizer is the "
+                  f"same one the discriminator was originally trained with.", flush=True)
+
+        # Registering here (rather than only in a separate post-hoc script,
+        # the way register_model.py handles nhot/lora) means every checkpoint
+        # saved during this run already carries the right auto_map, and is
+        # reloadable immediately via AutoModelForMaskedLM.from_pretrained(...,
+        # trust_remote_code=True) -- no separate registration step needed.
+        ElectraHeadConfig.register_for_auto_class()
+        ElectraHeadForMaskedLM.register_for_auto_class("AutoModelForMaskedLM")
+
+        head_config = ElectraHeadConfig(
+            discriminator_config=disc_config.to_dict(),
+            vocab_size=disc_config.vocab_size,
+            head_n_layers=args.electra_head_layers,
+            head_dropout=args.electra_head_dropout,
+        )
+        model = ElectraHeadForMaskedLM(head_config)
+        model.load_discriminator_backbone(
+            args.electra_discriminator_path,
+            unfreeze_layers=args.electra_unfreeze_layers,
+            freeze=True,
+        )
+        model.config.auto_map = {
+            "AutoConfig": "electra_model.ElectraHeadConfig",
+            "AutoModelForMaskedLM": "electra_model.ElectraHeadForMaskedLM",
+        }
+
+        trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+        total = sum(p.numel() for p in model.parameters())
+        print(f"[electra_head] loaded discriminator backbone from {args.electra_discriminator_path} "
+              f"(read-only; that checkpoint is untouched and still usable for fine-tuning on its own)", flush=True)
+        print(f"[electra_head] head_layers={args.electra_head_layers}, "
+              f"unfrozen top layers={args.electra_unfreeze_layers}/{disc_config.num_hidden_layers}, "
+              f"training {trainable:,} / {total:,} parameters", flush=True)
     else:
         model = AutoModelForMaskedLM.from_config(config, trust_remote_code=True)
 
     if args.pretrained:
+        assert args.custom not in ("electra", "electra_head"), (f"Resuming from a pretrained checkpoint via "
+            f"--pretrained isn't implemented for --custom {args.custom}. --custom electra has its own "
+            f"save layout (see ElectraForBabyLM.save_pretrained); --custom electra_head loads its starting "
+            f"point via --electra_discriminator_path instead.")
         model = model.from_pretrained(args.model_path)
 
 
