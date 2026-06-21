@@ -311,20 +311,50 @@ class ElectraForBabyLM(nn.Module):
         )
         gen_hidden = self.generator_backbone(input_ids=gen_input_ids, attention_mask=attention_mask).last_hidden_state
         gen_logits = self.generator_head(gen_hidden, self.generator_backbone.get_input_embeddings())  # [B,T,V]
-        gen_loss = nn.functional.cross_entropy(
-            gen_logits.view(-1, gen_logits.size(-1)), labels.view(-1), ignore_index=-100
-        )
+        if mask_positions.any():
+            gen_loss = nn.functional.cross_entropy(
+                gen_logits.view(-1, gen_logits.size(-1)), labels.view(-1), ignore_index=-100
+            )
+        else:
+            # cross_entropy with ignore_index averages over the non-ignored
+            # elements; if a batch happens to have zero masked positions
+            # (possible, if rare, with small batches/low mlm_prob), that
+            # average is 0/0 = NaN, which would silently poison the whole
+            # training run from there on. `* 0.0` keeps this connected to
+            # the autograd graph (so .backward() still works normally) while
+            # contributing exactly zero loss and zero gradient.
+            gen_loss = gen_logits.sum() * 0.0
 
         # ----- sample replacement tokens (no gradient back into generator) -----
+        # Two memory optimizations on top of the naive softmax+multinomial
+        # approach over the full [B,T,V] tensor:
+        #   1. Only the masked positions ever get used below (everything else
+        #      is discarded by the scatter-back) -- so gather just those rows
+        #      via boolean indexing first. With mlm_prob around 0.15-0.4,
+        #      this alone cuts the tensor size by roughly 60-85%.
+        #   2. torch.multinomial needs an internal O(V)-per-row workspace
+        #      (effectively a second same-sized buffer) to build its sampling
+        #      CDF. The Gumbel-max trick -- argmax(logits + Gumbel noise) --
+        #      is mathematically equivalent for categorical sampling but is
+        #      just an elementwise add + reduction, with no such extra
+        #      buffer. This is also what most real ELECTRA implementations
+        #      use, for the same reason.
+        # Combined, peak memory for this step drops by roughly an order of
+        # magnitude relative to the original full-tensor multinomial version.
         with torch.no_grad():
-            scaled_logits = gen_logits.float() / max(self.sample_temperature, 1e-4)
-            probs = torch.softmax(scaled_logits, dim=-1)
-            vocab_size = probs.size(-1)
-            sampled = torch.multinomial(probs.view(-1, vocab_size), num_samples=1)
-            sampled = sampled.view(original_ids.shape)
+            masked_logits = gen_logits[mask_positions]  # [N, V], N = mask_positions.sum()
+            sampled_at_masked = torch.empty(masked_logits.size(0), dtype=torch.long, device=gen_logits.device)
+            if masked_logits.numel() > 0:
+                scaled = masked_logits.float() / max(self.sample_temperature, 1e-4)
+                u = torch.rand_like(scaled).clamp_(min=1e-20, max=1.0)
+                gumbel_noise = -torch.log(-torch.log(u))
+                sampled_at_masked = torch.argmax(scaled + gumbel_noise, dim=-1)
+
+            sampled = original_ids.clone()
+            sampled[mask_positions] = sampled_at_masked
 
         # ----- build the discriminator's corrupted input -----
-        disc_input_ids = torch.where(mask_positions, sampled, original_ids)
+        disc_input_ids = sampled  # already equals original_ids except at mask_positions
         replaced = mask_positions & sampled.ne(original_ids)
         disc_labels = replaced.float()
 
